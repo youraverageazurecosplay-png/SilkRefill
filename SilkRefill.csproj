@@ -9,5 +9,6 @@
   <ItemGroup>
     <PackageReference Include="BepInEx.Core" Version="5.*" />
     <PackageReference Include="Silksong.GameLibs" Version="1.2.0-silksong1.0.30000" />
+    <PackageReference Include="UnityEngine.Modules" Version="2021.3.33" />
   </ItemGroup>
 </Project>
