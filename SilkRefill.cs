@@ -9,7 +9,7 @@ using UnityEngine;
 
 namespace SilkRefill
 {
-    [BepInPlugin("com.youraverageazurecosplay.silkrefill", "SilkRefill", "1.2.0")]
+    [BepInPlugin("com.youraverageazurecosplay.silkrefill", "SilkRefill", "1.2.1")]
     public class Plugin : BaseUnityPlugin
     {
         private const int Rosaries = 9999;
@@ -26,8 +26,26 @@ namespace SilkRefill
 
         private void Awake()
         {
-            new Harmony("com.youraverageazurecosplay.silkrefill").PatchAll();
+            var h = new Harmony("com.youraverageazurecosplay.silkrefill");
+            TryPatch(h, typeof(PlayerData), "TakeHealth", nameof(Hooks.OneShotPrefix));
+            TryPatch(h, typeof(HeroController), "TickSaltEffect", nameof(Hooks.SaltPrefix));
+            TryPatch(h, typeof(HeroController), "TickFrostEffect", nameof(Hooks.FrostPrefix));
+            TryPatch(h, typeof(HeroController), "SetIsMaggoted", nameof(Hooks.MuckPrefix));
             Logger.LogInfo("SilkRefill loaded. F9 opens the menu.");
+        }
+
+        // Each patch is applied on its own; if one can't attach it is skipped and logged,
+        // and never takes the game down with it.
+        private void TryPatch(Harmony h, Type type, string method, string prefix)
+        {
+            try
+            {
+                var orig = AccessTools.Method(type, method);
+                if (orig == null) { Logger.LogWarning("Skipped patch, method not found: " + type.Name + "." + method); return; }
+                var pre = typeof(Hooks).GetMethod(prefix, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                h.Patch(orig, prefix: new HarmonyMethod(pre));
+            }
+            catch (Exception e) { Logger.LogWarning("Patch failed for " + type.Name + "." + method + ": " + e.Message); }
         }
 
         private void Update()
@@ -145,65 +163,91 @@ namespace SilkRefill
         }
     }
 
-    // Makes every hit non-lethal while enabled, so multi-mask damage can't kill
-    // you before the refill in Update runs. (Does not stop hazard instant-kills.)
-    [HarmonyPatch(typeof(PlayerData), "TakeHealth")]
-    internal static class NoOneShotPatch
+    // All hazard hooks use reflection for game members that changed between game
+    // versions, and swallow every exception (returning true = run the original).
+    internal static class Hooks
     {
-        private static void Prefix(PlayerData __instance, ref int amount)
-        {
-            if (!Plugin.NoOneShot) return;
-            if (amount >= __instance.health)
-                amount = Math.Max(0, __instance.health - 1);
-        }
-    }
+        private const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
 
-    // ---- Hazard immunity (targets confirmed against Assembly-CSharp) ----
-
-    [HarmonyPatch]
-    internal static class NoSaltPatch
-    {
-        private static IEnumerable<MethodBase> TargetMethods()
+        private static void SetField(object o, string name, object value)
         {
-            var method = AccessTools.Method(typeof(HeroController), "TickSaltEffect");
-            if (method != null) yield return method;
+            var f = o.GetType().GetField(name, Any);
+            if (f != null) f.SetValue(o, value);
         }
 
-        private static bool Prefix(HeroController __instance)
+        public static void OneShotPrefix(PlayerData __instance, ref int amount)
         {
-            if (!Plugin.NoSalt) return true;
-            var state = __instance.cState;
-            foreach (var fieldName in new[] { "inSaltWater", "isSalted" })
+            try
             {
-                var field = AccessTools.Field(state.GetType(), fieldName);
-                if (field != null) field.SetValue(state, false);
+                if (!Plugin.NoOneShot) return;
+                if (amount >= __instance.health)
+                    amount = Math.Max(0, __instance.health - 1);
             }
-            return false;
+            catch { }
         }
-    }
 
-    [HarmonyPatch(typeof(HeroController), "TickFrostEffect")]
-    internal static class NoFrostPatch
-    {
-        private static bool Prefix(HeroController __instance)
+        public static bool SaltPrefix(HeroController __instance)
         {
-            if (!Plugin.NoFrost) return true;
-            var t = Traverse.Create(__instance);
-            t.Field("frostAmount").SetValue(0f);
-            t.Field("frostDamageTimer").SetValue(0f);
-            __instance.cState.isFrosted = false;
-            __instance.cState.inFrostRegion = false;
-            StatusVignette.SetFrostVignetteAmount(0f);
-            return false;
+            try
+            {
+                if (!Plugin.NoSalt) return true;
+                __instance.GetType().GetMethod("ResetSaltEffect", Any)?.Invoke(__instance, null);
+                var cs = __instance.cState;
+                SetField(cs, "inSaltWater", false);
+                SetField(cs, "isSalted", false);
+                return false;
+            }
+            catch { return true; }
         }
-    }
 
-    [HarmonyPatch(typeof(HeroController), "SetIsMaggoted")]
-    internal static class NoMuckPatch
-    {
-        private static void Prefix(ref bool value)
+        public static bool FrostPrefix(HeroController __instance)
+        {
+            try
+            {
+                if (!Plugin.NoFrost) return true;
+                SetField(__instance, "frostAmount", 0f);
+                SetField(__instance, "frostDamageTimer", 0f);
+                var cs = __instance.cState;
+                SetField(cs, "isFrosted", false);
+                SetField(cs, "inFrostRegion", false);
+                ClearFrostVignette();
+                return false;
+            }
+            catch { return true; }
+        }
+
+        public static void MuckPrefix(ref bool value)
         {
             if (Plugin.NoMuck) value = false;
+        }
+
+        private static MethodInfo vignetteMethod;
+        private static object vignetteEnum;
+        private static bool vignetteResolved;
+
+        private static void ClearFrostVignette()
+        {
+            if (!vignetteResolved)
+            {
+                vignetteResolved = true;
+                try
+                {
+                    var sv = typeof(HeroController).Assembly.GetType("StatusVignette");
+                    vignetteMethod = sv?.GetMethod("SetManualVignetteAmount", Any);
+                    if (vignetteMethod != null)
+                        vignetteEnum = Enum.Parse(vignetteMethod.GetParameters()[1].ParameterType, "Frost");
+                    else
+                        vignetteMethod = sv?.GetMethod("SetFrostVignetteAmount", Any);
+                }
+                catch { vignetteMethod = null; }
+            }
+            if (vignetteMethod == null) return;
+            try
+            {
+                if (vignetteEnum != null) vignetteMethod.Invoke(null, new object[] { 0f, vignetteEnum });
+                else vignetteMethod.Invoke(null, new object[] { 0f });
+            }
+            catch { }
         }
     }
 }
