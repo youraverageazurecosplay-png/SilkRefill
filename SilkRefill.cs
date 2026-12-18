@@ -45,8 +45,9 @@ namespace SilkRefill
             if (RefillSilk && data.silk < data.CurrentSilkMax)
                 hero.RefillSilkToMax();
 
-            if (LockShards && data.ShellShards < Gameplay.GetCurrencyCap((CurrencyType)1))
-                data.AddShards(Gameplay.GetCurrencyCap((CurrencyType)1) - data.ShellShards);
+            var shardCap = GlobalSettings.Gameplay.GetCurrencyCap(CurrencyType.Shard);
+            if (LockShards && data.ShellShards < shardCap)
+                data.AddShards(shardCap - data.ShellShards);
 
             if (LockRosaries && Time.unscaledTime >= nextRosaryTime)
             {
@@ -159,15 +160,24 @@ namespace SilkRefill
 
     // ---- Hazard immunity (targets confirmed against Assembly-CSharp) ----
 
-    [HarmonyPatch(typeof(HeroController), "TickSaltEffect")]
+    [HarmonyPatch]
     internal static class NoSaltPatch
     {
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            var method = AccessTools.Method(typeof(HeroController), "TickSaltEffect");
+            if (method != null) yield return method;
+        }
+
         private static bool Prefix(HeroController __instance)
         {
             if (!Plugin.NoSalt) return true;
-            __instance.ResetSaltEffect();
-            __instance.cState.inSaltWater = false;
-            __instance.cState.isSalted = false;
+            var state = __instance.cState;
+            foreach (var fieldName in new[] { "inSaltWater", "isSalted" })
+            {
+                var field = AccessTools.Field(state.GetType(), fieldName);
+                if (field != null) field.SetValue(state, false);
+            }
             return false;
         }
     }
@@ -183,7 +193,7 @@ namespace SilkRefill
             t.Field("frostDamageTimer").SetValue(0f);
             __instance.cState.isFrosted = false;
             __instance.cState.inFrostRegion = false;
-            StatusVignette.SetManualVignetteAmount(0f, StatusVignette.ManualVignettes.Frost);
+            StatusVignette.SetFrostVignetteAmount(0f);
             return false;
         }
     }
