@@ -9,17 +9,19 @@ using UnityEngine;
 
 namespace SilkRefill
 {
-    [BepInPlugin("com.youraverageazurecosplay.silkrefill", "SilkRefill", "1.2.1")]
+    [BepInPlugin("com.youraverageazurecosplay.silkrefill", "SilkRefill", "1.3.1")]
     public class Plugin : BaseUnityPlugin
     {
         private const int Rosaries = 9999;
 
         // Feature toggles (set from the F9 window)
-        internal static bool RefillMasks, RefillSilk, LockRosaries, LockShards, NoOneShot, NoSalt, NoFrost, NoMuck;
+        internal static bool RefillMasks, RefillSilk, LockRosaries, LockShards, NoOneShot, NoSalt, NoFrost, NoMuck, NoClip, ShowHitboxes, InfTools, EquipAnywhere;
 
         private bool menuOpen;
-        private Rect window = new Rect(40, 40, 320, 330);
+        private Rect window = new Rect(40, 40, 330, 470);
         private float nextRosaryTime;
+        private bool noclipOn, hitboxApplied, equipApplied;
+        private float savedGravity = 1f, nextToolTime;
         private string status = "";
         private bool prevCursorVisible;
         private CursorLockMode prevLock;
@@ -51,11 +53,30 @@ namespace SilkRefill
         private void Update()
         {
             if (Input.GetKeyDown(KeyCode.F9)) SetMenu(!menuOpen);
+            ApplyHitboxes();
+            ApplyEquipAnywhere();
 
             var hero = HeroController.instance;
             var data = PlayerData.instance;
             // Skip menus, loading and death so we don't fight the game
             if (hero == null || data == null || hero.cState.dead || data.health <= 0) return;
+
+            try { TickNoclip(hero); } catch (Exception e) { NoClip = false; Logger.LogWarning("Noclip disabled: " + e.Message); }
+
+            if (InfTools && Time.unscaledTime >= nextToolTime)
+            {
+                nextToolTime = Time.unscaledTime + 0.25f;
+                try
+                {
+                    foreach (var tool in ToolItemManager.GetUnlockedTools().ToList())
+                    {
+                        int max = ToolItemManager.GetToolStorageAmount(tool);
+                        int left = tool.SavedData.AmountLeft;
+                        if (left < max) tool.CollectFree(max - left);
+                    }
+                }
+                catch (Exception e) { InfTools = false; Logger.LogWarning("Infinite tools disabled: " + e.Message); }
+            }
 
             if (RefillMasks && data.health < data.CurrentMaxHealth)
                 hero.AddHealth(data.CurrentMaxHealth - data.health);
@@ -72,6 +93,66 @@ namespace SilkRefill
                 nextRosaryTime = Time.unscaledTime + 1f;
                 if (data.geo < Rosaries) hero.AddGeo(Rosaries - data.geo);
                 else if (data.geo > Rosaries) hero.TakeGeo(data.geo - Rosaries);
+            }
+        }
+
+        // Uses the game's own built-in collider drawer (DebugDrawColliderRuntime).
+        private void ApplyHitboxes()
+        {
+            if (ShowHitboxes == hitboxApplied) return;
+            hitboxApplied = ShowHitboxes;
+            try
+            {
+                typeof(HeroController).Assembly.GetType("DebugDrawColliderRuntime")
+                    ?.GetProperty("IsShowing", BindingFlags.Public | BindingFlags.Static)
+                    ?.SetValue(null, ShowHitboxes, null);
+            }
+            catch (Exception e) { Logger.LogWarning("Hitboxes failed: " + e.Message); }
+        }
+
+        // The game has its own flag for this (CheatManager.CanChangeEquipsAnywhere);
+        // the inventory checks it whenever you're not at a bench.
+        private void ApplyEquipAnywhere()
+        {
+            if (EquipAnywhere == equipApplied) return;
+            equipApplied = EquipAnywhere;
+            try
+            {
+                typeof(HeroController).Assembly.GetType("CheatManager")
+                    ?.GetProperty("CanChangeEquipsAnywhere", BindingFlags.Public | BindingFlags.Static)
+                    ?.SetValue(null, EquipAnywhere, null);
+            }
+            catch (Exception e) { Logger.LogWarning("Equip anywhere failed: " + e.Message); }
+        }
+
+        // Arrow keys / WASD to fly, hold Shift to go faster.
+        private void TickNoclip(HeroController hero)
+        {
+            var t = Traverse.Create(hero);
+            var rb = t.Field("rb2d").GetValue<Rigidbody2D>();
+            var col = t.Field("col2d").GetValue<Collider2D>();
+            if (rb == null || col == null) return;
+
+            if (NoClip)
+            {
+                if (!noclipOn) { noclipOn = true; savedGravity = rb.gravityScale; }
+                col.enabled = false;
+                rb.gravityScale = 0f;
+                rb.velocity = Vector2.zero;
+
+                var d = Vector2.zero;
+                if (Input.GetKey(KeyCode.LeftArrow) || Input.GetKey(KeyCode.A)) d.x -= 1f;
+                if (Input.GetKey(KeyCode.RightArrow) || Input.GetKey(KeyCode.D)) d.x += 1f;
+                if (Input.GetKey(KeyCode.UpArrow) || Input.GetKey(KeyCode.W)) d.y += 1f;
+                if (Input.GetKey(KeyCode.DownArrow) || Input.GetKey(KeyCode.S)) d.y -= 1f;
+                float speed = Input.GetKey(KeyCode.LeftShift) ? 30f : 12f;
+                hero.transform.position += (Vector3)(d.normalized * speed * Time.deltaTime);
+            }
+            else if (noclipOn)
+            {
+                noclipOn = false;
+                col.enabled = true;
+                rb.gravityScale = savedGravity;
             }
         }
 
@@ -120,6 +201,12 @@ namespace SilkRefill
             NoSalt = GUILayout.Toggle(NoSalt, " Salt water (instant kill)");
             NoFrost = GUILayout.Toggle(NoFrost, " Frost");
             NoMuck = GUILayout.Toggle(NoMuck, " Muckmaggots");
+            GUILayout.Space(8);
+            GUILayout.Label("Extras");
+            NoClip = GUILayout.Toggle(NoClip, " Noclip (arrows/WASD, Shift = fast)");
+            ShowHitboxes = GUILayout.Toggle(ShowHitboxes, " Show hitboxes");
+            InfTools = GUILayout.Toggle(InfTools, " Infinite tools");
+            EquipAnywhere = GUILayout.Toggle(EquipAnywhere, " Change crest/tools anywhere");
             GUILayout.Space(4);
             if (GUILayout.Button("Dump hazard symbols"))
                 status = DumpSymbols();
